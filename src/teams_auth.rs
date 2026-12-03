@@ -134,7 +134,7 @@ impl TeamsAuth {
         // Someone else may have refreshed while we waited for the lock.
         let stale = cache
             .as_ref()
-            .map_or(true, |c| c.fetched_at.elapsed() >= MIN_REFRESH_INTERVAL);
+            .is_none_or(|c|c.fetched_at.elapsed() >= MIN_REFRESH_INTERVAL);
         if stale {
             match self.fetch_keys().await {
                 Ok(keys) => {

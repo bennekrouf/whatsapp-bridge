@@ -21,6 +21,9 @@ pub enum BridgeError {
     #[error("LLM tool loop exceeded {max_rounds} rounds")]
     ToolLoopExhausted { max_rounds: usize },
 
+    #[error("LLM answered with no text (finish reason: {finish_reason})")]
+    EmptyReply { finish_reason: String },
+
     // ── Store errors ─────────────────────────────────────────────────────────
     #[error("Store returned HTTP {status}: {message}")]
     Store { status: u16, message: String },
@@ -96,6 +99,7 @@ impl BridgeError {
             BridgeError::AiRegionUnavailable(_) => "AiRegionUnavailable",
             BridgeError::AiRegionNotChosen => "AiRegionNotChosen",
             BridgeError::ToolLoopExhausted { .. } => "ToolLoopExhausted",
+            BridgeError::EmptyReply { .. } => "EmptyReply",
             BridgeError::Store { .. } => "Store",
             BridgeError::StoreNetwork(_) => "StoreNetwork",
             BridgeError::GatewayNetwork(_) => "GatewayNetwork",
@@ -132,6 +136,7 @@ impl BridgeError {
             "ToolLoopExhausted" => {
                 "That needed more steps than I can take in one go. Try asking for something smaller."
             }
+            "EmptyReply" => "I couldn't put an answer together. Try asking again, or for something smaller.",
             _ => "Something went wrong on my side. Please try again in a moment.",
         }
     }

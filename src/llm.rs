@@ -11,6 +11,10 @@ use std::sync::Arc;
 const SETTINGS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_TOOL_ROUNDS: usize = 10;
 
+/// Added to the system prompt of the call made once the tool rounds are spent.
+const OUT_OF_ROUNDS: &str = "You cannot call any more tools for this message. Answer now from what \
+you have: say what you found or did, what failed and why, and what is still left to do.";
+
 /// The most of one tool result the model reads in the turn that called it,
 /// in characters (about 7k tokens of JSON). An API can answer with hundreds of
 /// kilobytes (Azure DevOps' work item types, a long list), and every round of
@@ -253,17 +257,25 @@ impl LlmClient {
         let mut messages = normalize_history(history);
         messages.push(ChatMessage::text("user", user_message));
 
-        for round in 0..MAX_TOOL_ROUNDS {
+        // One call more than there are tool rounds: the last may not use tools,
+        // so a long request ends in an answer rather than in nothing.
+        for round in 0..=MAX_TOOL_ROUNDS {
+            let last = round == MAX_TOOL_ROUNDS;
             // The system prompt is not part of the saved history: it can change
             // between turns, and the latest one should apply.
             let mut request_messages = Vec::with_capacity(messages.len() + 1);
-            request_messages.push(ChatMessage::text("system", system_prompt));
+            let system = match last {
+                true => format!("{system_prompt}\n\n{OUT_OF_ROUNDS}"),
+                false => system_prompt.to_string(),
+            };
+            request_messages.push(ChatMessage::text("system", system));
             request_messages.extend(messages.iter().cloned());
             let req = ChatRequest {
                 model: llm.model.clone(),
                 max_tokens: self.max_tokens,
                 messages: request_messages,
                 tools: chat_tools.clone(),
+                tool_choice: (last && !chat_tools.is_empty()).then_some("none"),
             };
 
             let resp = self.call_api_with_retry(&llm, &req).await?;
@@ -286,11 +298,23 @@ impl LlmClient {
                     app_log!(warn, finish_reason = ?choice.finish_reason, "Unexpected finish reason");
                 }
                 let text = reply.content.as_str().unwrap_or_default().to_string();
+                // No channel can send an empty message, and saving one would
+                // put it in front of the model on every later turn.
+                if text.trim().is_empty() {
+                    return Err(BridgeError::EmptyReply {
+                        finish_reason: choice.finish_reason.unwrap_or_else(|| "none".into()),
+                    });
+                }
                 messages.push(ChatMessage::text("assistant", text.clone()));
                 strip_reasoning(&mut messages);
                 shorten_tool_results(&mut messages);
                 return Ok((text, messages));
             };
+            // Asked again despite being told not to: running them would act
+            // with no round left to report it.
+            if last {
+                break;
+            }
 
             app_log!(info, round = round, "Model requested tool calls");
             messages.push(reply);
@@ -496,6 +520,11 @@ pub fn normalize_history(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
             }
             m = ChatMessage::text(&m.role, text);
         }
+        // Empty answers saved before they were refused.
+        let blank = m.content.is_null() || m.content.as_str().is_some_and(|t| t.trim().is_empty());
+        if m.role == "assistant" && blank && m.tool_calls.as_ref().is_none_or(|c| c.is_empty()) {
+            continue;
+        }
         if out.is_empty() && m.role != "user" {
             continue;
         }
@@ -645,11 +674,24 @@ mod tests {
                 description: "Lists items".into(),
                 input_schema: serde_json::json!({ "type": "object", "properties": {} }),
             })],
+            tool_choice: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["tools"][0]["type"], "function");
         assert_eq!(v["tools"][0]["function"]["parameters"]["type"], "object");
         assert!(v["messages"][0].get("tool_calls").is_none());
+        assert!(v.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn a_saved_empty_answer_is_not_sent_again() {
+        let h = normalize_history(vec![
+            ChatMessage::text("user", "one"),
+            ChatMessage::text("assistant", " "),
+            ChatMessage::text("user", "two"),
+        ]);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].content.as_str(), Some("one\ntwo"));
     }
 
     #[test]

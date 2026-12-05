@@ -20,15 +20,13 @@
 // would be shared by everyone in it while tools run as one person — that needs
 // its own design before it is allowed.
 
+use crate::delivery::first_sighting;
 use crate::teams_api::{Destination, TeamsCredential};
 use crate::turn::{run_turn, Inbound};
 use crate::AppState;
 use actix_web::{web, HttpRequest, HttpResponse};
 use graflog::app_log;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
 pub const CHANNEL: &str = "teams";
 
@@ -63,26 +61,6 @@ pub struct Conversation {
     pub id: String,
     #[serde(default)]
     pub conversation_type: String,
-}
-
-/// Activities seen recently, so a retried one is not answered twice.
-static SEEN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-const SEEN_FOR: Duration = Duration::from_secs(10 * 60);
-
-/// True the first time an activity is seen within `SEEN_FOR`.
-fn first_sighting(key: String) -> bool {
-    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    let now = Instant::now();
-    if seen.len() > 10_000 {
-        seen.retain(|_, at| now.duration_since(*at) < SEEN_FOR);
-    }
-    match seen.get(&key) {
-        Some(at) if now.duration_since(*at) < SEEN_FOR => false,
-        _ => {
-            seen.insert(key, now);
-            true
-        }
-    }
 }
 
 /// Teams puts "<at>Bot name</at>" in the text wherever someone mentions the
@@ -218,7 +196,7 @@ pub async fn incoming(
 
 #[cfg(test)]
 mod tests {
-    use super::{first_sighting, strip_mentions, Activity};
+    use super::{strip_mentions, Activity};
 
     #[test]
     fn mentions_of_the_bot_are_removed() {
@@ -228,13 +206,6 @@ mod tests {
         assert_eq!(strip_mentions("<at>Ribh</at>"), "");
         // An unclosed tag is left as typed rather than eating the message.
         assert_eq!(strip_mentions("a <at>b"), "a <at>b");
-    }
-
-    #[test]
-    fn a_retried_activity_is_seen_only_once() {
-        assert!(first_sighting("app:act-1".into()));
-        assert!(!first_sighting("app:act-1".into()));
-        assert!(first_sighting("app:act-2".into()));
     }
 
     #[test]

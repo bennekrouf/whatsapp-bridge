@@ -4,12 +4,19 @@
 // the secret we gave it in a header. Parse the update into (who, what), run the
 // turn, send the reply. That is the whole adapter — everything else is shared.
 //
+// The update is acknowledged at once and the turn runs in the background.
+// Telegram sends an update again when the answer is slow, and a turn with tool
+// calls can take minutes: run before answering, one message would be paid for,
+// and its actions done, more than once. A repeat that still arrives is dropped
+// by its update_id.
+//
 //   POST /telegram/webhook/{bot_id}
 //
 // `bot_id` is the number before the colon in the bot token, and is public; the
 // secret in `X-Telegram-Bot-Api-Secret-Token` is what proves the caller is
 // Telegram and not someone who guessed the URL.
 
+use crate::delivery::{conversation_lock, first_sighting};
 use crate::turn::{run_turn, Inbound};
 use crate::AppState;
 use actix_web::{web, HttpRequest, HttpResponse};
@@ -20,6 +27,7 @@ pub const CHANNEL: &str = "telegram";
 
 #[derive(Debug, Deserialize)]
 pub struct Update {
+    pub update_id: i64,
     pub message: Option<Message>,
 }
 
@@ -86,6 +94,11 @@ pub async fn incoming(
         return ok();
     }
 
+    if !first_sighting(format!("{CHANNEL}:{bot_id}:{}", body.update_id)) {
+        app_log!(info, bot_id = %bot_id, "Telegram update already handled — ignored");
+        return ok();
+    }
+
     let (text, from_id, chat_id) = match &body.message {
         Some(Message { text: Some(t), from: Some(u), chat }) => (t.clone(), u.id, chat.id),
         _ => return ok(), // edits, stickers, joins — not conversation
@@ -96,32 +109,38 @@ pub async fn incoming(
 
     app_log!(info, tenant_id = %channel.tenant_id, "Telegram message received");
 
-    let reply = match run_turn(
-        &state,
-        Inbound {
-            channel: CHANNEL,
-            external_id: &external_id,
-            tenant_id: &channel.tenant_id,
-            system_prompt: &channel.system_prompt,
-            text: &text,
-        },
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            app_log!(error, error = %e, tenant = %channel.tenant_id, "Failed to handle Telegram message: {}", e.kind());
-            state
-                .store
-                .log_failed_message(CHANNEL, &channel.tenant_id, &external_id, &text, e.kind(), &e.to_string())
-                .await;
-            e.reply().to_string()
-        }
-    };
+    let lock = conversation_lock(format!("{CHANNEL}:{bot_id}:{chat_id}"));
+    let state = state.into_inner();
 
-    if let Err(e) = state.telegram.send_text(&channel.credential, chat_id, &reply).await {
-        app_log!(error, error = %e, "Failed to send Telegram reply");
-    }
+    tokio::spawn(async move {
+        let _turn = lock.lock().await;
+        let reply = match run_turn(
+            &state,
+            Inbound {
+                channel: CHANNEL,
+                external_id: &external_id,
+                tenant_id: &channel.tenant_id,
+                system_prompt: &channel.system_prompt,
+                text: &text,
+            },
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                app_log!(error, error = %e, tenant = %channel.tenant_id, "Failed to handle Telegram message: {}", e.kind());
+                state
+                    .store
+                    .log_failed_message(CHANNEL, &channel.tenant_id, &external_id, &text, e.kind(), &e.to_string())
+                    .await;
+                e.reply().to_string()
+            }
+        };
+
+        if let Err(e) = state.telegram.send_text(&channel.credential, chat_id, &reply).await {
+            app_log!(error, error = %e, "Failed to send Telegram reply");
+        }
+    });
 
     ok()
 }
